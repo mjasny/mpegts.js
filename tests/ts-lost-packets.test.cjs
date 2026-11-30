@@ -70,3 +70,24 @@ test('TS packets with an adaptation field beyond their end are dropped as damage
 
     assert.deepEqual(queuedFrames(demuxer), [[1000, 0, 417], [1026, 1, 417], [1104, 4, 417], [1130, 5, 417]]);
 });
+
+test('TS demuxer finds the next packet after lost bytes, and drops the PES packets they damaged', () => {
+    const demuxer = createDemuxer();
+    const counters = {};
+    const frames = (first, count) => concatBytes(...Array.from({ length: count }, (_, i) => frame(first + i)));
+    const stream = new Uint8Array(tsChunk([
+        programTables(counters, [[0x03, 0x101]]),
+        // 23 packets, without PES_packet_length
+        tsPackets(counters, 0x101, pes(0xc0, framePts(0), frames(0, 10))),
+        tsPackets(counters, 0x101, pes(0xc0, framePts(10), frames(10, 2), true))
+    ].flat()));
+    // From the 4th packet of the first PES to the 20th, after its first frame: as 16 packets
+    // are missing, the continuity_counter of the packet found next continues the one cut short
+    const loss_start = 5 * 188 + 100;
+    const damaged = concatBytes(stream.subarray(0, loss_start), stream.subarray(loss_start + 16 * 188 - 50));
+    // The first chunk ends before the sync byte after the next packet start
+    const consumed = demuxer.parseChunks(damaged.slice(0, 1340).buffer, 0);
+    demuxer.parseChunks(damaged.slice(consumed).buffer, consumed);
+
+    assert.deepEqual(queuedFrames(demuxer), [[1261, 10, 417], [1287, 11, 417]]);
+});
