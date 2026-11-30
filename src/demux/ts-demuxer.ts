@@ -550,7 +550,10 @@ class TSDemuxer extends BaseDemuxer {
         Log.w(this.TAG, `Lost data of PID ${pid} (${reason}), dropping its PES packet`);
 
         const common_pids = this.pmt_!.common_pids;
-        if (pid === common_pids.adts_aac || pid === common_pids.loas_aac) {
+        if (pid === common_pids.h264) {
+            // drop the pictures that refer to lost ones
+            this.pushH264Samples(this.h264_recovery_point_rewriter_.discontinuity());
+        } else if (pid === common_pids.adts_aac || pid === common_pids.loas_aac) {
             this.aac_last_incomplete_data_ = null;
         } else if (pid === common_pids.mp3) {
             this.mp3_last_incomplete_data_ = null;
