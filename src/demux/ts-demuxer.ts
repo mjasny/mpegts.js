@@ -1040,7 +1040,14 @@ class TSDemuxer extends BaseDemuxer {
 
             if (nalu_avc1.type === H264NaluType.kSliceSPS) {
                 // Notice: parseSPS requires Nalu without startcode or length-header
-                const details = SPSParser.parseSPS(nalu_payload.data);
+                let details;
+                try {
+                    details = SPSParser.parseSPS(nalu_payload.data);
+                } catch (error) {
+                    // e.g. damaged on the way. Decoders keep the last valid SPS.
+                    Log.w(this.TAG, `H264: Dropping SPS that fails to parse: ${error}`);
+                    continue;
+                }
                 if (!this.video_init_segment_dispatched_) {
                     this.video_metadata_.sps = nalu_avc1;
                     this.video_metadata_.details = details;
