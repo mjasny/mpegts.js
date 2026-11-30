@@ -25,6 +25,18 @@ import { SampleInfo, MediaSegmentInfo, MediaSegmentInfoList } from '../core/medi
 import { IllegalStateException } from '../utils/exception.js';
 
 
+// Longest timestamp gap of raw MPEG audio filled with silent frames, in milliseconds
+const MPEG_AUDIO_MAX_GAP_FILL = 10000;
+
+// A frame with the header of the given MPEG audio frame, without CRC, and a zero body, which
+// allocates no bits (Layer I and II) or has no main data (Layer III): silence of the same duration
+function getSilentMpegAudioFrame(frame) {
+    const silent = new Uint8Array(frame.byteLength);
+    silent.set(frame.subarray(0, 4), 0);
+    silent[1] |= 0x01;  // protection_bit: no CRC
+    return silent;
+}
+
 // Fragmented mp4 remuxer
 class MP4Remuxer {
 
@@ -469,6 +481,40 @@ class MP4Remuxer {
                     }
                 }
                 this._audioNextDts = dts + sampleDuration;
+
+                if (mpegRawTrack && this._fillAudioTimestampGap) {
+                    // MSE times raw MPEG audio by its frame durations only, so a timestamp gap, e.g. after
+                    // frames were dropped for lost data, would move all later audio earlier than video
+                    const frameCount = Math.round(sampleDuration / refSampleDuration);
+                    if (frameCount > 1 && sampleDuration <= MPEG_AUDIO_MAX_GAP_FILL) {
+                        Log.w(this.TAG, `MPEG audio timestamp gap after dts ${dts} ms, ` +
+                            `filled with ${frameCount - 1} silent frames`);
+                        const frameDuration = sampleDuration / frameCount;
+                        const silentUnit = getSilentMpegAudioFrame(unit);
+                        needFillSilentFrames = true;
+                        silentFrames = [];
+                        for (let j = 1; j < frameCount; j++) {
+                            const silentDts = dts + j * frameDuration;
+                            silentFrames.push({
+                                dts: silentDts,
+                                pts: silentDts,
+                                cts: 0,
+                                unit: silentUnit,
+                                size: silentUnit.byteLength,
+                                duration: frameDuration,
+                                originalDts: originalDts,
+                                flags: {
+                                    isLeading: 0,
+                                    dependsOn: 1,
+                                    isDependedOn: 0,
+                                    hasRedundancy: 0
+                                }
+                            });
+                            mdatBytes += silentUnit.byteLength;
+                        }
+                        sampleDuration = frameDuration;
+                    }
+                }
             }
 
             if (firstDts === -1) {
