@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const loadSource = require('./helpers/load-source.cjs');
 const { mp3Frame, concatBytes } = require('./helpers/mp3.cjs');
+const { tsPackets, programTables, pes, pcrPacket, tsChunk } = require('./helpers/ts.cjs');
 
 // MPEG-1 Layer III, 128 kbps, 44.1 kHz: 417-byte frames of 1152 samples (26.12 ms).
 // The byte after the header marks each frame, so tests can tell frames apart.
@@ -93,4 +94,44 @@ test('TS MPEG audio drops a PES without PTS if there is no frame before it', () 
     demuxer.parseMP3Payload(concatBytes(frame(2), frame(3)), framePts(2));
 
     assert.deepEqual(queuedFrames(demuxer), [[1052, 2, 417], [1078, 3, 417]]);
+});
+
+// The PTS or PCR base (90 kHz) ms after the 33-bit timestamps wrap around, or before it if ms < 0
+function wrappedTimestamp(ms) {
+    return (2 ** 33 + ms * 90) % 2 ** 33;
+}
+
+// The TS packets of the steps ['pcr', ms] and ['audio', ms, frame index], timed by wrappedTimestamp(ms). The PCR
+// is on a PID of its own, e.g. the one of video, which audio converted on the fly can arrive a few 100 ms behind.
+function wrapAroundPackets(steps) {
+    const counters = {};
+    return [
+        programTables(counters, [[0x03, 0x101]], 0x100),
+        ...steps.map(([kind, ms, index]) => kind === 'pcr'
+            ? pcrPacket(0x100, wrappedTimestamp(ms))
+            : tsPackets(counters, 0x101, pes(0xc0, wrappedTimestamp(ms), frame(index), true)))
+    ].flat();
+}
+
+test('TS demuxer keeps audio before a PCR wraparound that arrives after it in order', () => {
+    const demuxer = createDemuxer();
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    demuxer.parseChunks(tsChunk(wrapAroundPackets([
+        ['pcr', -100], ['audio', -400, 0], ['pcr', 200], ['audio', -100, 1], ['audio', 200, 2]
+    ])), 0);
+
+    // The wraparound in milliseconds, which the demuxer rounds timestamps down to
+    const wraparound = Math.floor(2 ** 33 / 90);
+    assert.deepEqual(
+        queuedFrames(demuxer).map(([dts, index]) => [dts - wraparound, index]),
+        [[-400, 0], [-100, 1], [200, 2]]
+    );
+});
+
+test('TS demuxer keeps audio before a PCR wraparound in order when the stream starts after it', () => {
+    const demuxer = createDemuxer();
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    demuxer.parseChunks(tsChunk(wrapAroundPackets([['pcr', 200], ['audio', -100, 0], ['audio', 200, 1]])), 0);
+
+    assert.deepEqual(queuedFrames(demuxer).map(([dts, index]) => [dts, index]), [[-100, 0], [200, 1]]);
 });

@@ -1,5 +1,7 @@
 const { concatBytes } = require('./bytes.cjs');
 
+const PCR_FLAG = 0x10;
+
 // Splits a PSI section or PES packet into the 188-byte TS packets of a PID, counting
 // continuity_counter per PID in counters. The first packet has payload_unit_start_indicator
 // set. The last packet is filled up with adaptation field stuffing.
@@ -39,10 +41,9 @@ function section(tableId, tableIdExtension, body) {
 
 const PMT_PID = 0x1000;
 
-// The PAT and PMT of program 1, with the PCR on the first of the elementary streams, which
-// are [stream_type, elementary_PID] pairs, optionally followed by the bytes of their descriptors
-function programTables(counters, streams) {
-    const pcrPid = streams[0][1];
+// The PAT and PMT of program 1, with the PCR on pcrPid, by default the first of the elementary streams,
+// which are [stream_type, elementary_PID] pairs, optionally followed by the bytes of their descriptors
+function programTables(counters, streams, pcrPid = streams[0][1]) {
     const pmt = section(0x02, 1, [
         0xe0 | (pcrPid >> 8), pcrPid & 0xff, 0xf0, 0,
         ...streams.flatMap(([type, pid, descriptors = []]) => [
@@ -66,9 +67,20 @@ function pes(streamId, pts, payload, bounded = false) {
     ]), payload);
 }
 
+// A TS packet with only an adaptation field, which carries a PCR with the base pcrBase (90 kHz)
+function pcrPacket(pid, pcrBase) {
+    const packet = new Uint8Array(188).fill(0xff);
+    packet.set([
+        0x47, pid >> 8, pid & 0xff, 0x20, 183, PCR_FLAG,
+        Math.floor(pcrBase / 2 ** 25), Math.floor(pcrBase / 2 ** 17) & 0xff, Math.floor(pcrBase / 2 ** 9) & 0xff,
+        Math.floor(pcrBase / 2) & 0xff, (pcrBase % 2) * 0x80 | 0x7e, 0
+    ]);
+    return packet;
+}
+
 // The chunk of a byte stream, as TSDemuxer.parseChunks() takes it
 function tsChunk(packets) {
     return concatBytes(...packets).buffer;
 }
 
-module.exports = { tsPackets, programTables, pes, tsChunk };
+module.exports = { tsPackets, programTables, pes, pcrPacket, tsChunk };
