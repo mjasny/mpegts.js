@@ -792,6 +792,11 @@ class TSDemuxer extends BaseDemuxer {
         const info_start_index = 12 + program_info_length;
         const info_bytes = section_length - 9 - program_info_length - 4;
 
+        // DVB marks AC-3 and E-AC-3 by a descriptor of PES private data. Not every browser supports
+        // them in MSE, so such a stream is only played if the program has no other audio.
+        let dvb_ac3_pid: number | undefined;
+        let dvb_eac3_pid: number | undefined;
+
         for (let i = info_start_index; i < info_start_index + info_bytes; ) {
             const stream_type = data[i] as StreamType;
             const elementary_PID = ((data[i + 1] & 0x1F) << 8) | data[i + 2];
@@ -876,6 +881,10 @@ class TSDemuxer extends BaseDemuxer {
                             if (elementary_PID === pmt.common_pids.av1) {
                                 this.video_metadata_.av1c = data.subarray(offset + 2, offset + 2 + length)
                             }
+                        } else if (tag === 0x6A && dvb_ac3_pid === undefined && dvb_eac3_pid === undefined) { // DVB AC-3 descriptor (EN 300 468)
+                            dvb_ac3_pid = elementary_PID;
+                        } else if (tag === 0x7A && dvb_ac3_pid === undefined && dvb_eac3_pid === undefined) { // DVB enhanced AC-3 descriptor
+                            dvb_eac3_pid = elementary_PID;
                         }
 
                         offset += 2 + length;
@@ -934,6 +943,12 @@ class TSDemuxer extends BaseDemuxer {
             }
 
             i += 5 + ES_info_length;
+        }
+
+        const has_other_audio = pmt.common_pids.adts_aac || pmt.common_pids.loas_aac || pmt.common_pids.ac3 || pmt.common_pids.eac3 || pmt.common_pids.opus || pmt.common_pids.mp3;
+        if (!has_other_audio) {
+            pmt.common_pids.ac3 = dvb_ac3_pid;
+            pmt.common_pids.eac3 = dvb_eac3_pid;
         }
 
         if (program_number === this.current_program_) {
