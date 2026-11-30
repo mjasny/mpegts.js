@@ -23,6 +23,7 @@ import {IllegalStateException} from '../utils/exception';
 import BaseDemuxer from './base-demuxer';
 import { PAT, PESData, SectionData, SliceQueue, PIDToSliceQueues, PMT, ProgramToPMTMap, StreamType } from './pat-pmt-pes';
 import { AVCDecoderConfigurationRecord, H264AnnexBParser, H264NaluAVC1, H264NaluPayload, H264NaluType } from './h264';
+import { H264RecoveryPointRewriter, H264RecoveryPointUnit } from './h264-recovery-point';
 import SPSParser from './sps-parser';
 import { AACADTSParser, AACFrame, AACLOASParser, AudioSpecificConfig, LOASAACFrame } from './aac';
 import { MPEG4AudioObjectTypes, MPEG4SamplingFrequencyIndex } from './mpeg4-audio';
@@ -38,6 +39,16 @@ import { KLVData, klv_parse } from './klv';
 import AV1OBUInMpegTsParser from './av1';
 import AV1OBUParser from './av1-parser';
 import { PGSData } from './pgs-data';
+
+type H264Sample = {
+    units: H264RecoveryPointUnit[];
+    length: number;
+    isKeyframe: boolean;
+    dts: number;
+    pts: number;
+    cts: number;
+    file_position: number;
+};
 
 type AdaptationFieldInfo = {
     discontinuity_indicator?: number;
@@ -176,6 +187,12 @@ class TSDemuxer extends BaseDemuxer {
     private video_track_ = {type: 'video', id: 1, sequenceNumber: 0, samples: [] as any[], length: 0};
     private audio_track_ = {type: 'audio', id: 2, sequenceNumber: 0, samples: [] as any[], length: 0};
 
+    // Turns H.264 random access points without IDR picture into IDR pictures
+    private h264_recovery_point_rewriter_ = new H264RecoveryPointRewriter<H264Sample>({
+        warn: (message: string) => Log.w(this.TAG, message),
+        verbose: (message: string) => Log.v(this.TAG, message)
+    });
+
     public constructor(probe_data: any, config: any) {
         super();
 
@@ -268,6 +285,7 @@ class TSDemuxer extends BaseDemuxer {
 
     public resetMediaInfo() {
         this.media_info_ = new MediaInfo();
+        this.h264_recovery_point_rewriter_.reset();
     }
 
     public parseChunks(chunk: ArrayBuffer, byte_start: number): number {
@@ -1213,7 +1231,10 @@ class TSDemuxer extends BaseDemuxer {
                     if (this.video_metadata_.sps && this.video_metadata_.pps) {
                         if (this.video_metadata_changed_) {
                             // flush stashed frames before changing codec metadata
+                            this.pushH264Samples(this.h264_recovery_point_rewriter_.flush());
                             this.dispatchVideoMediaSegment(true);
+                            // decoding restarts with the new codec metadata
+                            this.h264_recovery_point_rewriter_.reset();
                         }
                         // notify new codec metadata (maybe changed)
                         this.dispatchVideoInitSegment();
@@ -1232,6 +1253,8 @@ class TSDemuxer extends BaseDemuxer {
             if (this.video_init_segment_dispatched_) {
                 units.push(nalu_avc1);
                 length += nalu_avc1.data.byteLength;
+            } else if (nalu_avc1.type === H264NaluType.kSliceSPS || nalu_avc1.type === H264NaluType.kSlicePPS) {
+                this.h264_recovery_point_rewriter_.parseParameterSet(nalu_payload.data);
             }
         }
 
@@ -1239,8 +1262,7 @@ class TSDemuxer extends BaseDemuxer {
         const dts_ms = Math.floor(dts! / this.timescale_);
 
         if (units.length) {
-            const track = this.video_track_;
-            const avc_sample = {
+            const avc_sample: H264Sample = {
                 units,
                 length,
                 isKeyframe: keyframe,
@@ -1249,7 +1271,21 @@ class TSDemuxer extends BaseDemuxer {
                 cts: pts_ms - dts_ms,
                 file_position
             };
-            track.samples.push(avc_sample);
+            this.pushH264Samples(this.h264_recovery_point_rewriter_.push(avc_sample));
+        }
+    }
+
+    private pushH264Samples(samples: H264Sample[]) {
+        const track = this.video_track_;
+        for (let i = 0; i < samples.length; i++) {
+            const sample = samples[i];
+            // NAL units may have been rewritten
+            let length = 0;
+            for (let j = 0; j < sample.units.length; j++) {
+                length += sample.units[j].data.byteLength;
+            }
+            sample.length = length;
+            track.samples.push(sample);
             track.length += length;
         }
     }
