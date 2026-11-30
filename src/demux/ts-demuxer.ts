@@ -129,6 +129,8 @@ class TSDemuxer extends BaseDemuxer {
     // The last TS packet with payload of each PES PID, to detect lost and duplicate packets
     private pes_last_packets_: {[pid: number]: Uint8Array | undefined} = {};
     private damaged_packet_reported_ = false;
+    // Bytes got lost, and TS packets are searched for
+    private sync_lost_ = false;
 
     private video_metadata_: {
         vps: H265NaluHVC1 | undefined,
@@ -283,7 +285,16 @@ class TSDemuxer extends BaseDemuxer {
             offset = this.sync_offset_;
         }
 
+        const bytes = new Uint8Array(chunk);
+
         while (offset + this.ts_packet_size_ <= chunk.byteLength) {
+            if (this.sync_lost_ || bytes[offset + this.syncByteOffset()] !== 0x47) {
+                offset = this.resync(bytes, offset, byte_start);
+                if (this.sync_lost_) {
+                    break;
+                }
+            }
+
             const file_position = byte_start + offset;
 
             if (this.ts_packet_size_ === 192) {
@@ -292,12 +303,6 @@ class TSDemuxer extends BaseDemuxer {
             }
 
             const data = new Uint8Array(chunk, offset, 188);
-
-            const sync_byte = data[0];
-            if (sync_byte !== 0x47) {
-                Log.e(this.TAG, `sync_byte = ${sync_byte}, not 0x47`);
-                break;
-            }
 
             const transport_error_indicator = (data[1] & 0x80) >>> 7;
             const payload_unit_start_indicator = (data[1] & 0x40) >>> 6;
@@ -404,6 +409,36 @@ class TSDemuxer extends BaseDemuxer {
         this.dispatchAudioVideoMediaSegment();
 
         return offset;  // consumed bytes
+    }
+
+    private syncByteOffset(): number {
+        // m2ts packets start with a 4-byte ATS field
+        return this.ts_packet_size_ === 192 ? 4 : 0;
+    }
+
+    // Lost bytes, e.g. chunks of a live stream that a slow consumer missed, leave the next TS
+    // packet elsewhere. Drops what they damaged, and finds the next packet whose sync byte is
+    // followed by another one a packet later. Returns its offset; while sync_lost_ stays set,
+    // the offset up to which no packet can start, as the chunk ends too early to tell.
+    private resync(bytes: Uint8Array, offset: number, byte_start: number): number {
+        if (!this.sync_lost_) {
+            this.sync_lost_ = true;
+            Log.w(this.TAG, `Lost TS packet sync at byte ${byte_start + offset}`);
+            this.section_slice_queues_ = {};
+            for (const pid in this.pes_slice_queues_) {
+                this.onPESDataLost(Number(pid), 'lost TS packet sync');
+            }
+        }
+        const sync_byte_offset = this.syncByteOffset();
+        const end = bytes.byteLength - this.ts_packet_size_ - sync_byte_offset;
+        for (; offset < end; offset++) {
+            if (bytes[offset + sync_byte_offset] === 0x47
+                    && bytes[offset + this.ts_packet_size_ + sync_byte_offset] === 0x47) {
+                this.sync_lost_ = false;
+                break;
+            }
+        }
+        return offset;
     }
 
     private isPESPID(pid: number): boolean {
