@@ -114,6 +114,45 @@ test('TS MPEG audio drops a PES that lost TS packets, with the split frame befor
     assert.deepEqual(queuedFrames(demuxer), [[1000, 0, 417], [1026, 1, 417], [1130, 5, 417]]);
 });
 
+test('TS MPEG audio fills the gap of a lost PES with silent frames for raw MPEG audio', () => {
+    const load = loadSource();
+    const TSDemuxer = load('demux/ts-demuxer.ts').default;
+    const MP4Remuxer = load('remux/mp4-remuxer.js').default;
+    const demuxer = new TSDemuxer({ ts_packet_size: 188, sync_offset: 0 }, {});
+    const remuxer = new MP4Remuxer({ isLive: true, fixAudioTimestampGap: true });
+    // As in every browser but Firefox: MSE times 'audio/mpeg' by the frame durations alone
+    remuxer._mp3UseMpegAudio = true;
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    demuxer.onMediaInfo = () => {};
+    remuxer.onInitSegment = () => {};
+    // The index of each frame, or the header of a silent frame
+    const output = [];
+    remuxer.onMediaSegment = (type, segment) => {
+        const data = new Uint8Array(segment.data);
+        for (let offset = 0; offset < data.byteLength; offset += 417) {
+            const frame = data.subarray(offset, offset + 417);
+            output.push(frame.subarray(4).some(byte => byte !== 0) ? frame[6] : Array.from(frame.subarray(0, 4)));
+        }
+    };
+    remuxer.bindDataSource(demuxer);
+
+    // Layer III frames with CRC, marked after it, two per PES
+    const crcFrame = (index) => {
+        const data = mp3Frame([0xff, 0xfa, 0x90, 0x00], 417);
+        data[6] = index;
+        return data;
+    };
+    const counters = {};
+    const audio = (n) => tsPackets(counters, 0x101, pes(0xc0, framePts(n), concatBytes(crcFrame(n), crcFrame(n + 1)), true));
+    const packets = [programTables(counters, [[0x03, 0x101]]), audio(1), audio(3), audio(5), audio(7)];
+    packets[2].splice(1, 1);
+    demuxer.parseChunks(tsChunk(packets.flat()), 0);
+    remuxer.flushStashedSamples();
+
+    const silent = [0xff, 0xfb, 0x90, 0x00];
+    assert.deepEqual(output, [1, 2, silent, silent, 5, 6, 7, 8]);
+});
+
 // The PTS or PCR base (90 kHz) ms after the 33-bit timestamps wrap around, or before it if ms < 0
 function wrappedTimestamp(ms) {
     return (2 ** 33 + ms * 90) % 2 ** 33;
