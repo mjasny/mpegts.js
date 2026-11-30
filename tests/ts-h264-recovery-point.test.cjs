@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const loadSource = require('./helpers/load-source.cjs');
 const { annexB } = require('./helpers/video.cjs');
+const { RANDOM_ACCESS_INDICATOR, tsPackets, programTables, pes, tsChunk } = require('./helpers/ts.cjs');
 
 // Writes H.264 syntax elements (7.2), then rbsp_trailing_bits() and emulation prevention
 class BitWriter {
@@ -308,4 +309,133 @@ test('TS H.264 streams that start with an IDR picture stay unchanged', () => {
         Array.from(samples, sample => Array.from(sample.units, unit => Buffer.from(unit.data.subarray(4)).toString('hex'))),
         nalus.map(units => units.map(unit => Buffer.from(unit).toString('hex')))
     );
+});
+
+const VIDEO_PID = 0x100;
+
+// Muxes one access unit per unbounded PES packet at 25 fps, in 90 kHz timestamps
+function videoAccessUnits(counters) {
+    let index = 0;
+    return (flags, ...nalus) => {
+        const timestamp = 90000 + 3600 * index++;
+        return tsPackets(counters, VIDEO_PID, pes(0xe0, timestamp, annexB(...nalus)), flags);
+    };
+}
+
+// Long enough for PES packets of three TS packets
+const longSlice = options => slice({ padding: 400, ...options });
+
+function demuxTS(counters, accessUnits) {
+    const events = [];
+    const demuxer = createDemuxer(events);
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    demuxer.parseChunks(tsChunk([...programTables(counters, [[0x1b, VIDEO_PID]]), ...accessUnits.flat()]), 0);
+    return events;
+}
+
+test('TS H.264 pictures after lost TS packets are dropped until decoding can restart', () => {
+    const counters = {};
+    const accessUnit = videoAccessUnits(counters);
+    const accessUnits = [
+        accessUnit(RANDOM_ACCESS_INDICATOR, sps(), pps, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 5, pocLsb: 20 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 6, pocLsb: 22 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 7, pocLsb: 24 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 8, pocLsb: 26 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 9, pocLsb: 28 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 10, pocLsb: 30 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 11, pocLsb: 32 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 12, pocLsb: 34 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 13, pocLsb: 36 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 14, pocLsb: 38 })),
+        // Unbounded PES packets end at the next one
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 15, pocLsb: 40 }))
+    ];
+    // Lost: a TS packet within frame_num 7, then the first one of frame_num 11, which
+    // leaves open where frame_num 10 ends
+    accessUnits[2].splice(1, 1);
+    accessUnits[6].splice(0, 1);
+
+    assert.deepEqual(demuxTS(counters, accessUnits), [
+        { init: 'avc1.4d001e' },
+        { dts: 1000, key: true, nalType: 5, frameNum: 0, idrPicId: 7, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] },
+        { dts: 1040, key: false, nalType: 1, frameNum: 1, pocLsb: 2 },
+        { dts: 1160, key: true, nalType: 5, frameNum: 0, idrPicId: 8, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] },
+        // Consecutive IDR pictures differ in idr_pic_id
+        { dts: 1320, key: true, nalType: 5, frameNum: 0, idrPicId: 7, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] },
+        { dts: 1360, key: false, nalType: 1, frameNum: 1, pocLsb: 2 }
+    ]);
+});
+
+test('TS H.264 random access point held back when TS packets get lost stays unconverted', () => {
+    const counters = {};
+    const accessUnit = videoAccessUnits(counters);
+    const accessUnits = [
+        accessUnit(RANDOM_ACCESS_INDICATOR, sps(), pps, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 5, pocLsb: 20 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 6, pocLsb: 22 })),
+        // The next picture would tell whether it can become an IDR picture
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 7, pocLsb: 24 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 8, pocLsb: 26 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 9, pocLsb: 28 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 10, pocLsb: 30 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 11, pocLsb: 32 }))
+    ];
+    accessUnits[3].splice(1, 1);
+
+    assert.deepEqual(demuxTS(counters, accessUnits), [
+        { init: 'avc1.4d001e' },
+        { dts: 1000, key: true, nalType: 5, frameNum: 0, idrPicId: 7, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] },
+        { dts: 1040, key: false, nalType: 1, frameNum: 1, pocLsb: 2 },
+        { dts: 1080, key: false, nalType: 1, frameNum: 2, pocLsb: 4 },
+        { dts: 1200, key: true, nalType: 5, frameNum: 0, idrPicId: 8, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] }
+    ]);
+});
+
+test('TS H.264 pictures after lost TS packets are dropped for at most 10 seconds, also when more get lost', () => {
+    const counters = {};
+    const accessUnit = videoAccessUnits(counters);
+    // Decoding cannot restart at P pictures
+    const accessUnits = [
+        accessUnit(RANDOM_ACCESS_INDICATOR, sps(), pps, longSlice({ idr: true, type: SLICE_I, frameNum: 0, pocLsb: 0 }))
+    ];
+    for (let i = 1; i < 300; i++) {
+        accessUnits.push(accessUnit(0, longSlice({ type: SLICE_P, frameNum: i % 16, pocLsb: 2 * i % 64 })));
+    }
+    // Lost: TS packets at 2000 ms and 7000 ms
+    accessUnits[25].splice(1, 1);
+    accessUnits[150].splice(1, 1);
+
+    const events = demuxTS(counters, accessUnits);
+    assert.deepEqual(events[0], { init: 'avc1.4d001e' });
+    // Dropped from 2040 ms on for 10 s; the last PES packet does not end
+    const kept = Array.from({ length: 299 }, (_, i) => i).filter(i => i < 25 || i >= 276);
+    assert.deepEqual(events.slice(1).map(event => event.dts), kept.map(i => 1000 + 40 * i));
+    assert.deepEqual(events[26], { dts: 12040, key: false, nalType: 1, frameNum: 4, pocLsb: 40 });
+});
+
+test('TS H.264 IDR pictures made consecutive by lost TS packets differ in idr_pic_id', () => {
+    const counters = {};
+    const accessUnit = videoAccessUnits(counters);
+    const accessUnits = [
+        accessUnit(RANDOM_ACCESS_INDICATOR, sps(), pps, longSlice({ idr: true, type: SLICE_I, frameNum: 0, pocLsb: 0 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 1, pocLsb: 2 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 2, pocLsb: 4 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 3, pocLsb: 6 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, longSlice({ idr: true, idrPicId: 8, type: SLICE_I, frameNum: 0, pocLsb: 0 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 1, pocLsb: 2 })),
+        accessUnit(RANDOM_ACCESS_INDICATOR, recoveryPoint, longSlice({ type: SLICE_I, frameNum: 2, pocLsb: 4 })),
+        accessUnit(0, longSlice({ type: SLICE_P, frameNum: 3, pocLsb: 6 }))
+    ];
+    // Lost: TS packets right after the IDR pictures, which makes the converted
+    // random access points follow them
+    accessUnits[1].splice(1, 1);
+    accessUnits[5].splice(1, 1);
+
+    assert.deepEqual(demuxTS(counters, accessUnits), [
+        { init: 'avc1.4d001e' },
+        { dts: 1000, key: true, nalType: 5, frameNum: 0, idrPicId: 0, pocLsb: 0, marking: [0, 0] },
+        { dts: 1080, key: true, nalType: 5, frameNum: 0, idrPicId: 7, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] },
+        { dts: 1120, key: false, nalType: 1, frameNum: 1, pocLsb: 2 },
+        { dts: 1160, key: true, nalType: 5, frameNum: 0, idrPicId: 8, pocLsb: 0, marking: [0, 0] },
+        { dts: 1240, key: true, nalType: 5, frameNum: 0, idrPicId: 7, pocLsb: 0, marking: [0, 0], sei: [hex(recoveryPoint)] }
+    ]);
 });
