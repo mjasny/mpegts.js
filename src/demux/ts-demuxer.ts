@@ -2265,6 +2265,9 @@ class TSDemuxer extends BaseDemuxer {
             + this.timestamp_offset_;
         if (timestamp + 0x100000000 < this.last_pcr_base_) {
             timestamp += 0x200000000; // pts/dts wraparound
+        } else if (timestamp > this.last_pcr_base_ + 0x100000000) {
+            // pts/dts from before a pcr wraparound, e.g. of audio that arrives after its presentation time
+            timestamp -= 0x200000000;
         }
         return timestamp;
     }
