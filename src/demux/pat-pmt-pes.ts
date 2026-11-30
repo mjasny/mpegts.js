@@ -114,6 +114,8 @@ export class SliceQueue {
     expected_length: number = 0;
     file_position: number = 0;
     random_access_indicator!: 0;
+    // Data of the PES packet was lost, so it is dropped
+    damaged: boolean = false;
 }
 
 export interface PIDToSliceQueues {
