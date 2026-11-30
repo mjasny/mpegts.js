@@ -1,5 +1,6 @@
 const { concatBytes } = require('./bytes.cjs');
 
+const RANDOM_ACCESS_INDICATOR = 0x40;
 const DISCONTINUITY_INDICATOR = 0x80;
 const PCR_FLAG = 0x10;
 
@@ -85,4 +86,6 @@ function tsChunk(packets) {
     return concatBytes(...packets).buffer;
 }
 
-module.exports = { DISCONTINUITY_INDICATOR, tsPackets, programTables, pes, pcrPacket, tsChunk };
+module.exports = {
+    RANDOM_ACCESS_INDICATOR, DISCONTINUITY_INDICATOR, tsPackets, programTables, pes, pcrPacket, tsChunk
+};
