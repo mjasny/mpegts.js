@@ -96,6 +96,24 @@ test('TS MPEG audio drops a PES without PTS if there is no frame before it', () 
     assert.deepEqual(queuedFrames(demuxer), [[1052, 2, 417], [1078, 3, 417]]);
 });
 
+test('TS MPEG audio drops a PES that lost TS packets, with the split frame before it', () => {
+    const demuxer = createDemuxer();
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    const counters = {};
+    const audio = (n, ...frames) => tsPackets(counters, 0x101, pes(0xc0, framePts(n), concatBytes(...frames), true));
+    const split_frames = [frame(2), frame(4)];
+    const packets = [
+        programTables(counters, [[0x03, 0x101]]),
+        audio(0, frame(0), frame(1), split_frames[0].subarray(0, 200)),
+        audio(3, split_frames[0].subarray(200), frame(3), split_frames[1].subarray(0, 200)),
+        audio(5, split_frames[1].subarray(200), frame(5))
+    ];
+    packets[2].splice(1, 1);
+    demuxer.parseChunks(tsChunk(packets.flat()), 0);
+
+    assert.deepEqual(queuedFrames(demuxer), [[1000, 0, 417], [1026, 1, 417], [1130, 5, 417]]);
+});
+
 // The PTS or PCR base (90 kHz) ms after the 33-bit timestamps wrap around, or before it if ms < 0
 function wrappedTimestamp(ms) {
     return (2 ** 33 + ms * 90) % 2 ** 33;

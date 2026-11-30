@@ -1,0 +1,72 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const loadSource = require('./helpers/load-source.cjs');
+const { mp3Frame, concatBytes } = require('./helpers/mp3.cjs');
+const { DISCONTINUITY_INDICATOR, tsPackets, programTables, pes, tsChunk } = require('./helpers/ts.cjs');
+
+// MPEG-1 Layer III, 128 kbps, 44.1 kHz: 417-byte frames of 1152 samples (26.12 ms).
+// The byte after the header marks each frame, so tests can tell frames apart.
+function frame(index) {
+    const data = mp3Frame([0xff, 0xfb, 0x90, 0x00], 417);
+    data[4] = index;
+    return data;
+}
+
+// PES timestamp (90 kHz) of the n-th frame of the stream, which starts at 1 second
+function framePts(n) {
+    return 90000 + Math.round(n * 1152 * 90000 / 44100);
+}
+
+function createDemuxer() {
+    const TSDemuxer = loadSource()('demux/ts-demuxer.ts').default;
+    const demuxer = new TSDemuxer({ ts_packet_size: 188, sync_offset: 0 }, {});
+    demuxer.has_audio_ = true;
+    demuxer.onError = (type, info) => assert.fail(`${type}: ${info}`);
+    demuxer.onMediaInfo = () => {};
+    demuxer.onTrackMetadata = () => {};
+    demuxer.onDataAvailable = () => {};
+    return demuxer;
+}
+
+// [dts in milliseconds, frame index, frame length] of each queued sample
+function queuedFrames(demuxer) {
+    return Array.from(demuxer.audio_track_.samples, sample => [sample.dts, sample.unit[4], sample.unit.byteLength]);
+}
+
+// The TS packets of the n-th and the next frame, in a PES packet with PES_packet_length.
+// The first of the five TS packets has the adaptation field flags unless they are 0.
+function audioPackets(counters, n, flags = 0) {
+    return tsPackets(counters, 0x101, pes(0xc0, framePts(n), concatBytes(frame(n), frame(n + 1)), true), flags);
+}
+
+test('TS duplicate packets and discontinuity_indicator lose no data, transport errors do', () => {
+    const demuxer = createDemuxer();
+    const counters = {};
+    const packets = [programTables(counters, [[0x03, 0x101]]), audioPackets(counters, 0), audioPackets(counters, 2)];
+    counters[0x101] += 5;
+    packets.push(audioPackets(counters, 4, DISCONTINUITY_INDICATOR), audioPackets(counters, 6), audioPackets(counters, 8));
+    packets[2].splice(2, 0, packets[2][1].slice());
+    // transport_error_indicator
+    packets[4][1][1] |= 0x80;
+    demuxer.parseChunks(tsChunk(packets.flat()), 0);
+
+    assert.deepEqual(queuedFrames(demuxer), [
+        [1000, 0, 417], [1026, 1, 417], [1052, 2, 417], [1078, 3, 417],
+        [1104, 4, 417], [1130, 5, 417], [1208, 8, 417], [1235, 9, 417]
+    ]);
+});
+
+test('TS packets with an adaptation field beyond their end are dropped as damaged', () => {
+    const demuxer = createDemuxer();
+    const counters = {};
+    const packets = [
+        programTables(counters, [[0x03, 0x101]]),
+        audioPackets(counters, 0), audioPackets(counters, 2), audioPackets(counters, 4)
+    ];
+    // adaptation_field_control 3, adaptation_field_length 184
+    packets[2][1][3] |= 0x20;
+    packets[2][1][4] = 184;
+    demuxer.parseChunks(tsChunk(packets.flat()), 0);
+
+    assert.deepEqual(queuedFrames(demuxer), [[1000, 0, 417], [1026, 1, 417], [1104, 4, 417], [1130, 5, 417]]);
+});
