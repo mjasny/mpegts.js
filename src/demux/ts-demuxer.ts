@@ -876,6 +876,10 @@ class TSDemuxer extends BaseDemuxer {
                             if (elementary_PID === pmt.common_pids.av1) {
                                 this.video_metadata_.av1c = data.subarray(offset + 2, offset + 2 + length)
                             }
+                        } else if (tag === 0x6A && !already_has_audio) { // DVB AC-3 descriptor (EN 300 468)
+                            pmt.common_pids.ac3 = elementary_PID;
+                        } else if (tag === 0x7A && !already_has_audio) { // DVB enhanced AC-3 descriptor
+                            pmt.common_pids.eac3 = elementary_PID;
                         }
 
                         offset += 2 + length;
