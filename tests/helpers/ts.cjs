@@ -1,17 +1,19 @@
 const { concatBytes } = require('./bytes.cjs');
 
+const DISCONTINUITY_INDICATOR = 0x80;
 const PCR_FLAG = 0x10;
 
 // Splits a PSI section or PES packet into the 188-byte TS packets of a PID, counting
 // continuity_counter per PID in counters. The first packet has payload_unit_start_indicator
-// set. The last packet is filled up with adaptation field stuffing.
-function tsPackets(counters, pid, payload) {
+// set, and the adaptation field flags (e.g. DISCONTINUITY_INDICATOR) unless they are 0. The
+// last packet is filled up with adaptation field stuffing.
+function tsPackets(counters, pid, payload, flags = 0) {
     const packets = [];
     let offset = 0;
     do {
         const first = offset === 0;
-        let adaptation = 0;
-        if (payload.byteLength - offset < 184) {
+        let adaptation = first && flags !== 0 ? 2 : 0;
+        if (payload.byteLength - offset < 184 - adaptation) {
             adaptation = 184 - (payload.byteLength - offset);
         }
         counters[pid] = ((counters[pid] ?? 15) + 1) & 0x0f;
@@ -20,7 +22,7 @@ function tsPackets(counters, pid, payload) {
         if (adaptation > 0) {
             packet[4] = adaptation - 1;
             if (adaptation > 1) {
-                packet[5] = 0;
+                packet[5] = first ? flags : 0;
             }
         }
         packet.set(payload.subarray(offset, offset + 184 - adaptation), 4 + adaptation);
@@ -83,4 +85,4 @@ function tsChunk(packets) {
     return concatBytes(...packets).buffer;
 }
 
-module.exports = { tsPackets, programTables, pes, pcrPacket, tsChunk };
+module.exports = { DISCONTINUITY_INDICATOR, tsPackets, programTables, pes, pcrPacket, tsChunk };
