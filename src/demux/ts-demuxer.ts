@@ -126,6 +126,9 @@ class TSDemuxer extends BaseDemuxer {
 
     private pes_slice_queues_: PIDToSliceQueues = {};
     private section_slice_queues_: PIDToSliceQueues = {};
+    // The last TS packet with payload of each PES PID, to detect lost and duplicate packets
+    private pes_last_packets_: {[pid: number]: Uint8Array | undefined} = {};
+    private damaged_packet_reported_ = false;
 
     private video_metadata_: {
         vps: H265NaluHVC1 | undefined,
@@ -183,6 +186,7 @@ class TSDemuxer extends BaseDemuxer {
         this.media_info_ = null!;
         this.pes_slice_queues_ = null!;
         this.section_slice_queues_ = null!;
+        this.pes_last_packets_ = null!;
 
         this.video_metadata_ = null!;
         this.av1_details_ = null;
@@ -295,11 +299,28 @@ class TSDemuxer extends BaseDemuxer {
                 break;
             }
 
+            const transport_error_indicator = (data[1] & 0x80) >>> 7;
             const payload_unit_start_indicator = (data[1] & 0x40) >>> 6;
             const transport_priority = (data[1] & 0x20) >>> 5;
             const pid = ((data[1] & 0x1F) << 8) | data[2];
             const adaptation_field_control = (data[3] & 0x30) >>> 4;
             const continuity_conunter = (data[3] & 0x0F);
+
+            const is_pes_pid = this.isPESPID(pid);
+            const damaged = transport_error_indicator === 1 || ((adaptation_field_control & 0x02) !== 0 && data[4] > 183);
+            if (damaged && !this.damaged_packet_reported_) {
+                // Even the PID can be wrong. Lost data of PES PIDs is detected by continuity_counter.
+                Log.w(this.TAG, `Dropping damaged TS packets: transport_error_indicator, or adaptation_field_length beyond the packet`);
+                this.damaged_packet_reported_ = true;
+            }
+            if (damaged || (is_pes_pid && this.checkContinuity(data, pid, adaptation_field_control))) {
+                offset += 188;
+                if (this.ts_packet_size_ === 204) {
+                    // skip parity word (16 bytes) for RS encoded TS
+                    offset += 16;
+                }
+                continue;
+            }
 
             const is_pcr_pid: boolean = (this.pmt_ && this.pmt_.pcr_pid === pid) ? true : false;
             const adaptation_field_info: AdaptationFieldInfo = {};
@@ -352,39 +373,22 @@ class TSDemuxer extends BaseDemuxer {
                                                 continuity_conunter,
                                                 random_access_indicator: adaptation_field_info.random_access_indicator
                                             });
-                } else if (this.pmt_ != undefined && this.pmt_.pid_stream_type[pid] != undefined) {
+                } else if (is_pes_pid) {
                     // PES
                     const ts_payload_length = 188 - ts_payload_start_index;
-                    const stream_type = this.pmt_.pid_stream_type[pid];
+                    const stream_type = this.pmt_!.pid_stream_type[pid];
 
-                    // process PES only for known common_pids
-                    if (pid === this.pmt_.common_pids.h264
-                            || pid === this.pmt_.common_pids.h265
-                            || pid === this.pmt_.common_pids.av1
-                            || pid === this.pmt_.common_pids.adts_aac
-                            || pid === this.pmt_.common_pids.loas_aac
-                            || pid === this.pmt_.common_pids.ac3
-                            || pid === this.pmt_.common_pids.eac3
-                            || pid === this.pmt_.common_pids.opus
-                            || pid === this.pmt_.common_pids.mp3
-                            || this.pmt_.pes_private_data_pids[pid] === true
-                            || this.pmt_.timed_id3_pids[pid] === true
-                            || this.pmt_.pgs_pids[pid] === true
-                            || this.pmt_.synchronous_klv_pids[pid] === true
-                            || this.pmt_.asynchronous_klv_pids[pid] === true
-                            ) {
-                        this.handlePESSlice(chunk,
-                                            offset + ts_payload_start_index,
-                                            ts_payload_length,
-                                            {
-                                                pid,
-                                                stream_type,
-                                                file_position,
-                                                payload_unit_start_indicator,
-                                                continuity_conunter,
-                                                random_access_indicator: adaptation_field_info.random_access_indicator
-                                            });
-                    }
+                    this.handlePESSlice(chunk,
+                                        offset + ts_payload_start_index,
+                                        ts_payload_length,
+                                        {
+                                            pid,
+                                            stream_type,
+                                            file_position,
+                                            payload_unit_start_indicator,
+                                            continuity_conunter,
+                                            random_access_indicator: adaptation_field_info.random_access_indicator
+                                        });
                 }
             }
 
@@ -400,6 +404,102 @@ class TSDemuxer extends BaseDemuxer {
         this.dispatchAudioVideoMediaSegment();
 
         return offset;  // consumed bytes
+    }
+
+    private isPESPID(pid: number): boolean {
+        const pmt = this.pmt_;
+        if (pmt == undefined
+                || pmt.pid_stream_type[pid] == undefined
+                || pmt.pid_stream_type[pid] === StreamType.kSCTE35
+                || pid === 0
+                || pid === this.current_pmt_pid_) {
+            return false;
+        }
+        // process PES only for known common_pids
+        return pid === pmt.common_pids.h264
+            || pid === pmt.common_pids.h265
+            || pid === pmt.common_pids.av1
+            || pid === pmt.common_pids.adts_aac
+            || pid === pmt.common_pids.loas_aac
+            || pid === pmt.common_pids.ac3
+            || pid === pmt.common_pids.eac3
+            || pid === pmt.common_pids.opus
+            || pid === pmt.common_pids.mp3
+            || pmt.pes_private_data_pids[pid] === true
+            || pmt.timed_id3_pids[pid] === true
+            || pmt.pgs_pids[pid] === true
+            || pmt.synchronous_klv_pids[pid] === true
+            || pmt.asynchronous_klv_pids[pid] === true;
+    }
+
+    // Checks the continuity_counter of a TS packet of a PES PID, e.g. for
+    // packets lost on the way over UDP. Returns whether the packet duplicates
+    // the previous one, and is to be skipped.
+    private checkContinuity(data: Uint8Array, pid: number, adaptation_field_control: number): boolean {
+        const discontinuity_indicator = (adaptation_field_control & 0x02) !== 0 && data[4] > 0 && (data[5] & 0x80) !== 0;
+        if ((adaptation_field_control & 0x01) === 0) {
+            // continuity_counter only counts packets with payload
+            if (discontinuity_indicator) {
+                this.pes_last_packets_[pid] = undefined;
+            }
+            return false;
+        }
+
+        const last_packet = this.pes_last_packets_[pid];
+        if (last_packet === undefined) {
+            this.pes_last_packets_[pid] = data;
+            return false;
+        }
+        const continuity_counter = data[3] & 0x0F;
+        if (continuity_counter === (last_packet[3] & 0x0F) && this.isDuplicatePacket(last_packet, data)) {
+            return true;
+        }
+        this.pes_last_packets_[pid] = data;
+        const expected_continuity_counter = (last_packet[3] + 1) & 0x0F;
+        if (continuity_counter !== expected_continuity_counter && !discontinuity_indicator) {
+            this.onPESDataLost(pid, `continuity_counter ${continuity_counter} instead of ${expected_continuity_counter}`);
+        }
+        return false;
+    }
+
+    // Duplicate packets repeat every byte, but the PCR
+    private isDuplicatePacket(original: Uint8Array, packet: Uint8Array): boolean {
+        if (packet[1] !== original[1] || packet[2] !== original[2] || packet[3] !== original[3]) {
+            return false;
+        }
+        let payload_start = 4;
+        if (packet[3] & 0x20) {
+            if (packet[4] !== original[4]) {
+                return false;
+            }
+            payload_start += 1 + packet[4];
+        }
+        for (let i = payload_start; i < 188; i++) {
+            if (packet[i] !== original[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Drops the PES packet that lost data, and makes the parsers that carry
+    // data over from one PES packet to the next start afresh
+    private onPESDataLost(pid: number, reason: string): void {
+        const slice_queue = this.pes_slice_queues_[pid];
+        if (slice_queue != undefined) {
+            if (slice_queue.damaged) {
+                return;
+            }
+            slice_queue.damaged = true;
+        }
+        Log.w(this.TAG, `Lost data of PID ${pid} (${reason}), dropping its PES packet`);
+
+        const common_pids = this.pmt_!.common_pids;
+        if (pid === common_pids.adts_aac || pid === common_pids.loas_aac) {
+            this.aac_last_incomplete_data_ = null;
+        } else if (pid === common_pids.mp3) {
+            this.mp3_last_incomplete_data_ = null;
+        }
     }
 
     private handleSectionSlice(buffer: ArrayBuffer, offset: number, length: number, misc: any): void {
@@ -479,6 +579,9 @@ class TSDemuxer extends BaseDemuxer {
                 if (slice_queue.expected_length === 0 || slice_queue.expected_length === slice_queue.total_length) {
                     this.emitPESSlices(slice_queue, misc);
                 } else {
+                    if (slice_queue.total_length > 0) {
+                        this.onPESDataLost(misc.pid, 'PES packet shorter than PES_packet_length');
+                    }
                     this.clearSlices(slice_queue, misc);
                 }
             }
@@ -505,6 +608,7 @@ class TSDemuxer extends BaseDemuxer {
         if (slice_queue.expected_length > 0 && slice_queue.expected_length === slice_queue.total_length) {
             this.emitPESSlices(slice_queue, misc);
         } else if (slice_queue.expected_length > 0 && slice_queue.expected_length < slice_queue.total_length) {
+            this.onPESDataLost(misc.pid, 'PES packet longer than PES_packet_length');
             this.clearSlices(slice_queue, misc);
         }
     }
@@ -530,6 +634,10 @@ class TSDemuxer extends BaseDemuxer {
     }
 
     private emitPESSlices(slice_queue: SliceQueue, misc: any): void {
+        if (slice_queue.damaged) {
+            this.clearSlices(slice_queue, misc);
+            return;
+        }
         const data = new Uint8Array(slice_queue.total_length);
         for (let i = 0, offset = 0; i < slice_queue.slices.length; i++) {
             const slice = slice_queue.slices[i];
